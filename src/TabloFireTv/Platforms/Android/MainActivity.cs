@@ -477,8 +477,8 @@ public class MainActivity : MauiAppCompatActivity
         _mosaicFocus = _mosaicSpotlight && delta != 0;
         ApplyMosaicAudio();
         ShowMosaicBanner();
-        // Left also asks for a minute without commercial moves, for when one was wrong or unwanted.
-        TellMosaicServer(auto: false, hold: delta < 0);
+        // A channel picked by hand stays put for a minute, commercials or not.
+        TellMosaicServer(auto: false, hold: delta != 0);
     }
 
     // Sends go one after another: two quick presses arriving the wrong way round would leave the
