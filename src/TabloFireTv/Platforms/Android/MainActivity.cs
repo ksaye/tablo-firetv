@@ -477,18 +477,19 @@ public class MainActivity : MauiAppCompatActivity
         _mosaicFocus = _mosaicSpotlight && delta != 0;
         ApplyMosaicAudio();
         ShowMosaicBanner();
-        TellMosaicServer(auto: false);
+        // Left also asks for a minute without commercial moves, for when one was wrong or unwanted.
+        TellMosaicServer(auto: false, hold: delta < 0);
     }
 
     // Sends go one after another: two quick presses arriving the wrong way round would leave the
     // big picture on one channel and the sound on another.
     private Task _mosaicSend = Task.CompletedTask;
 
-    private void TellMosaicServer(bool auto)
+    private void TellMosaicServer(bool auto, bool hold = false)
     {
         if (_mosaicId is not { } id) return;
         var body = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
-            new { pane = _mosaicPane, focus = _mosaicFocus, auto });
+            new { pane = _mosaicPane, focus = _mosaicFocus, auto, hold });
         _mosaicSend = _mosaicSend.ContinueWith(
             _ => Server.MultiView.ForwardAsync("POST", $"/api/mosaic/{id}/audio", body), TaskScheduler.Default).Unwrap();
     }
