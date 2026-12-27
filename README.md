@@ -62,6 +62,7 @@ Fire TV asks you to allow the app to install updates.
 |---|---|---|---|
 | **Arrows** | Move around | **↑ ↓** change channel · **← →** skip 10 s | **← →** skip 10 s |
 | **Center** | Select | Pause / resume · during a channel change: tune now | Pause / resume |
+| **Menu** (three lines) | | Time, title, when it ends and description | Title and position |
 | **Back** | Close a panel, or leave | Stop watching | Stop watching |
 
 Hold an arrow to repeat; skips get longer the longer you hold.
@@ -77,8 +78,15 @@ same Tablo, the app finds it by itself and a **Multi-view** tab appears. There i
 up: the app asks the network for a server every minute (UDP port 8788) and signs in to it with the
 Tablo account it already has. With no server, the tab stays hidden.
 
-- Pick 2–4 channels and start. **← / →** move the sound between panes (the server draws a yellow
-  border round the one you hear); **Center** shows which pane has the sound; **Back** stops.
+- Pick 2–4 channels and start. **← / →** move the sound between panes; **Center** shows which pane has the sound; **Back** stops.
+- With two or three channels and tablo-web 1.3.0 or later, the channel you move to also **gets
+  bigger**: 75% of the width, with the others at 25%. **↑ / ↓** go back to equal sizes. Show titles are
+  on the picture, and with two channels the small one has its captions underneath.
+- **It leaves commercials by itself.** While a channel is enlarged and goes to a commercial, the
+  picture and sound move to one that is not in a break, and come back afterwards. It works for live
+  programmes on antenna channels, and it can misjudge a long silence for a few seconds. To
+  turn it off, see [tablo-web's settings](https://github.com/ksaye/tablo-web/blob/main/docs/configuration.md#multi-view).
+- With four channels, or an older tablo-web, a yellow border marks the one you hear.
 - Every antenna channel uses a tuner while multi-view runs.
 - tablo-web on Windows opens the firewall for this itself. In Docker it needs host networking —
   see tablo-web's [Docker notes](https://github.com/ksaye/tablo-web/blob/main/docs/docker.md#networking).

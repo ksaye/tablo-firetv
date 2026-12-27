@@ -44,4 +44,13 @@ internal abstract class DisposingPlayerListener : Java.Lang.Object, IPlayerListe
     public virtual void OnPlaybackParametersChanged(PlaybackParameters? playbackParameters) => playbackParameters?.Dispose();
 
     public virtual void OnAvailableCommandsChanged(PlayerCommands? availableCommands) => availableCommands?.Dispose();
+
+    // Declared here as virtual so that a subclass's override is what Java calls. A subclass that only
+    // declares its own public method of the same name does NOT implement the interface member (the
+    // base already does, through the interface default), and Java never reaches it. In 1.1.2 and
+    // 1.1.3 that silently disabled retrying a live stream after an error, which froze the picture,
+    // and closing the player at the end of a recording.
+    public virtual void OnPlaybackStateChanged(int playbackState) { }
+
+    public virtual void OnPlayerError(PlaybackException? error) => error?.Dispose();
 }

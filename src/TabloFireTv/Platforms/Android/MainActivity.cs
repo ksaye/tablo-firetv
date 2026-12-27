@@ -15,6 +15,9 @@ using Microsoft.Extensions.Logging;
 using TabloFireTv.Updates;
 using AWebView = Android.Webkit.WebView;
 using AProgressBar = Android.Widget.ProgressBar;
+using AView = Android.Views.View;
+using Log = Android.Util.Log;
+using Android.Runtime;
 
 namespace TabloFireTv;
 
@@ -105,7 +108,7 @@ public class MainActivity : MauiAppCompatActivity
                     return res.clone().json().then(function(body){
                         if (body.url && body.id && window.AndroidTV) {
                             window.__tvNativeTakeover = true;
-                            window.AndroidTV.playMosaic(body.url, body.id, JSON.stringify(body.channels || []));
+                            window.AndroidTV.playMosaic(body.url, body.id, JSON.stringify(body.channels || []), body.layout || '');
                             // The native player owns the sound; stop the page's own auto-cycle,
                             // which app.js starts right after this resolves.
                             [0, 500, 1500].forEach(function(ms){
@@ -145,6 +148,8 @@ public class MainActivity : MauiAppCompatActivity
         };
     })();";
 
+    private const string Tag = "TabloFireTv";
+
     // Without a User-Agent the Tablo answers 403, and the video is fetched from it directly.
     private const string TabloUserAgent = "Tablo-FAST/1.7.0 (Mobile; iPhone; iOS 18.4)";
 
@@ -183,6 +188,13 @@ public class MainActivity : MauiAppCompatActivity
     private string? _mosaicId;
     private List<string> _mosaicLabels = [];
     private int _mosaicPane;
+    // The server can enlarge a pane ("spotlight"), and moves it around commercials: whether it can,
+    // whether one is enlarged now, the last move carried out, and a count of presses so that a move
+    // decided before a press is dropped.
+    private bool _mosaicSpotlight;
+    private bool _mosaicFocus;
+    private int _mosaicMoveSeq;
+    private int _mosaicPresses;
 
     private IExoPlayer? _player;
 
@@ -200,8 +212,18 @@ public class MainActivity : MauiAppCompatActivity
     private PlayerView? _playerView;
     private FrameLayout? _nativeOverlay;
     private TextView? _overlayTitle;
+    // Under the title, only while Menu's info is up on live TV: the description.
+    private TextView? _overlayInfo;
+    private LinearLayout? _overlayPanel;
+    // The airing the title currently describes, so Menu describes the right show.
+    private AiringDto? _shownAiring;
     private TextView? _overlayTime;
     private AProgressBar? _overlayProgress;
+    private LinearLayout? _overlayBottom;
+    // The bottom bar shows on start, on a seek and on pause/play, then hides itself. A paused
+    // recording holds its bar. Bumped to cancel a pending hide.
+    private int _barGeneration;
+    private const int BarHideMs = 4000;
     private readonly Handler _overlayHandler = new(Looper.MainLooper!);
 
     private readonly Handler _repeatHandler = new(Looper.MainLooper!);
@@ -349,6 +371,7 @@ public class MainActivity : MauiAppCompatActivity
         _nativePath = path;
         _targetPath = null;
         _nativeAirings.Clear();
+        ResetStallWatchdog();
 
         // ExoPlayer's HTTP stack is separate from the WebView's cookies, so it is handed the in-app
         // server's cookie explicitly: a recording's playlist comes from that server. The video
@@ -394,6 +417,8 @@ public class MainActivity : MauiAppCompatActivity
         if (live && _overlayProgress is { } pb) pb.Visibility = ViewStates.Gone;
         SetNativeTitleVisible(false);
         player.Play();
+        SetNativeTitleVisible(false);
+        ShowNativeBar();
         _overlayHandler.Post(NativeOverlayTick);
 
         // Fetch the channel list while the picture is starting, so the first Up or Down press
@@ -407,7 +432,7 @@ public class MainActivity : MauiAppCompatActivity
     /// server (with its sign-in cookie); every pane's audio is a separate audio track in it, so moving
     /// the sound is a track change here plus a note to the server to move its yellow border.
     /// </summary>
-    private void ShowMosaicPlayer(string relativeUrl, string id, string channelsJson)
+    private void ShowMosaicPlayer(string relativeUrl, string id, string channelsJson, string layout)
     {
         if (Server.MultiView.BaseUrl is not { } server)
         {
@@ -434,22 +459,70 @@ public class MainActivity : MauiAppCompatActivity
         _mosaicId = id;
         _mosaicLabels = labels;
         _mosaicPane = 0;
+        _mosaicSpotlight = layout == "spotlight";
+        _mosaicFocus = false;
+        _mosaicMoveSeq = 0;
         ShowMosaicBanner();
+        if (_mosaicSpotlight) _ = WatchBreaksAsync(id);
     }
 
-    /// <summary>← / →: move the sound to the previous / next pane.</summary>
+    /// <summary>← / →: move the sound to the previous / next pane, and enlarge it when the server
+    /// can. ↑ / ↓ (delta 0) goes back to equal sizes.</summary>
     private void StepMosaicPane(int delta)
     {
+        if (delta == 0 && !_mosaicFocus) return;
+        _mosaicPresses++;
         var count = Math.Max(_mosaicLabels.Count, 1);
         _mosaicPane = ((_mosaicPane + delta) % count + count) % count;
+        _mosaicFocus = _mosaicSpotlight && delta != 0;
         ApplyMosaicAudio();
         ShowMosaicBanner();
+        TellMosaicServer(auto: false);
+    }
 
-        var id = _mosaicId;
-        var pane = _mosaicPane;
-        if (id is not null)
-            _ = Task.Run(() => Server.MultiView.ForwardAsync("POST", $"/api/mosaic/{id}/audio",
-                System.Text.Encoding.UTF8.GetBytes($"{{\"pane\":{pane}}}")));
+    // Sends go one after another: two quick presses arriving the wrong way round would leave the
+    // big picture on one channel and the sound on another.
+    private Task _mosaicSend = Task.CompletedTask;
+
+    private void TellMosaicServer(bool auto)
+    {
+        if (_mosaicId is not { } id) return;
+        var body = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+            new { pane = _mosaicPane, focus = _mosaicFocus, auto });
+        _mosaicSend = _mosaicSend.ContinueWith(
+            _ => Server.MultiView.ForwardAsync("POST", $"/api/mosaic/{id}/audio", body), TaskScheduler.Default).Unwrap();
+    }
+
+    /// <summary>
+    /// While a channel is enlarged the server watches for its commercials and says which pane to go
+    /// to. The sound is switched here, so ask often; the answer is a few bytes from memory.
+    /// </summary>
+    private async Task WatchBreaksAsync(string id)
+    {
+        while (_mosaicId == id)
+        {
+            await Task.Delay(1000);
+            if (_mosaicId != id) return;
+            var presses = _mosaicPresses;
+            try
+            {
+                var (status, _, bytes) = await Task.Run(() => Server.MultiView.ForwardAsync("GET", $"/api/mosaic/{id}", null));
+                if (status != 200 || _mosaicId != id) continue;
+                using var doc = System.Text.Json.JsonDocument.Parse(bytes);
+                if (!doc.RootElement.TryGetProperty("move", out var move)
+                    || move.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
+                var seq = move.GetProperty("seq").GetInt32();
+                var pane = move.GetProperty("pane").GetInt32();
+                if (seq == _mosaicMoveSeq) continue;
+                _mosaicMoveSeq = seq;
+                // Only while a channel is enlarged, and never over a press made in the meantime.
+                if (!_mosaicFocus || presses != _mosaicPresses || pane == _mosaicPane) continue;
+                _mosaicPane = pane;
+                ApplyMosaicAudio();
+                TellMosaicServer(auto: true);
+            }
+            catch (Exception ex) { Log.Debug(Tag, $"Watching for commercials: {ex.Message}"); }
+        }
     }
 
     /// <summary>Select the audio track for the current pane. The audio renditions are in pane order;
@@ -501,7 +574,12 @@ public class MainActivity : MauiAppCompatActivity
             }
             _overlayHandler.PostDelayed(() =>
             {
-                if (_nativePlayerActive && _player is { } p) { p.Prepare(); p.Play(); }
+                if (!_nativePlayerActive || _player is not { } pp) return;
+                // Preparing in place re-reads whatever just broke the player (a corrupt timestamp,
+                // say); the live edge is a few seconds past it.
+                if (_nativeLive) pp.SeekToDefaultPosition();
+                pp.Prepare();
+                pp.Play();
             }, 1500);
             return;
         }
@@ -573,18 +651,74 @@ public class MainActivity : MauiAppCompatActivity
     private void ShowChannelBanner(NowDto now)
     {
         if (_overlayTitle is not { } t) return;
+        _shownAiring = now.Airing;
         t.Text = LiveTitleText(now.Channel, now.Airing);
         SetNativeTitleVisible(true);
     }
 
-    /// <summary>The same two lines the page's player heading uses (showLiveTitle in app.js).</summary>
-    private static string LiveTitleText(ChannelDto channel, AiringDto? airing)
+    /// <summary>
+    /// The time now, then the page's two player-heading lines (showLiveTitle in app.js), then when
+    /// the show runs: "6:23 PM / title / channel / 6 – 7 PM". It answers "how long has
+    /// this got left" without leaving the show.
+    /// </summary>
+    private string LiveTitleText(ChannelDto channel, AiringDto? airing)
     {
-        var name = $"{channel.Number} {channel.CallSign}".Trim();
-        if (airing is null) return name;
-        return string.IsNullOrEmpty(airing.Subtitle)
+        var name = ChannelLabel(channel);
+        // The clock leads; the show's own times sit under its name.
+        var now = Clock(DateTimeOffset.Now, ampm: true, always: true);
+        if (airing is null) return $"{now}\n{name}";
+        var heading = string.IsNullOrEmpty(airing.Subtitle)
             ? $"{airing.Title}\n{name}"
             : $"{airing.Title}\n{name} · {airing.Subtitle}";
+        var span = AiringSpan(airing);
+        return span.Length > 0 ? $"{now}\n{heading}\n{span}" : $"{now}\n{heading}";
+    }
+
+    /// <summary>
+    /// "4.2 Fox", not "4.2 KXYZD2": a bare call sign means nothing from the
+    /// couch. A channel whose name is already a brand (Heroes, Bounce, COZI-TV) keeps it; a call
+    /// sign becomes its network, and a subchannel whose own network is filler (KXYZDT) borrows
+    /// its main channel's (4.1 FOX). Independents with no network keep the call sign.
+    /// </summary>
+    private string ChannelLabel(ChannelDto channel)
+    {
+        var label = channel.CallSign;
+        if (LooksLikeCallSign(channel.CallSign))
+        {
+            var major = channel.Number.Split('.')[0];
+            var main = _lineup?.Find(n => n.Channel.Number == $"{major}.1")?.Channel;
+            label = NetworkName(channel.Network) ?? NetworkName(main?.Network) ?? channel.CallSign;
+        }
+        return $"{channel.Number} {label}".Trim();
+    }
+
+    private static bool LooksLikeCallSign(string s) =>
+        System.Text.RegularExpressions.Regex.IsMatch(s ?? "", @"^[KW][A-Z]{2,3}(-?(TV|HD|DT|LD|CD|D?\d))*$");
+
+    /// <summary>A real network's display name, or null for filler ("KXYZDT", "INDEPENDENT").</summary>
+    private static string? NetworkName(string? network)
+    {
+        if (string.IsNullOrWhiteSpace(network)) return null;
+        var n = network.Trim().ToUpperInvariant();
+        if (n == "INDEPENDENT" || LooksLikeCallSign(n) || n.EndsWith("DT")) return null;
+        return n switch { "FOX" => "Fox", _ => n.Length <= 4 ? n : network.Trim() };
+    }
+
+    /// <summary>"6 – 7 PM", "6:30 – 7 PM", "11:30 AM – 12:30 PM" in the stick's time zone.</summary>
+    internal static string AiringSpan(AiringDto airing)
+    {
+        if (!TryAiringWindow(airing, out var s, out var e)) return "";
+        var start = s.ToLocalTime();
+        var end = e.ToLocalTime();
+        var sameHalf = start.Hour < 12 == end.Hour < 12;
+        return $"{Clock(start, ampm: !sameHalf)} – {Clock(end, ampm: true)}";
+    }
+
+    private static string Clock(DateTimeOffset t, bool ampm, bool always = false)
+    {
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        var text = t.Minute == 0 && !always ? t.ToString("%h", inv) : t.ToString("h:mm", inv);
+        return ampm ? $"{text} {t.ToString("tt", inv)}" : text;
     }
 
     private static bool TryAiringWindow(AiringDto airing, out DateTimeOffset start, out DateTimeOffset end)
@@ -625,6 +759,7 @@ public class MainActivity : MauiAppCompatActivity
         var watched = DateTimeOffset.UtcNow.AddMilliseconds(-(behindMs + LiveOffsetMs));
         var airing = _nativeAirings.Find(a =>
             TryAiringWindow(a, out var s, out var e) && s <= watched && watched < e) ?? entry.Airing;
+        _shownAiring = airing;
         if (_overlayTitle is { } t) t.Text = LiveTitleText(entry.Channel, airing);
     }
 
@@ -683,8 +818,39 @@ public class MainActivity : MauiAppCompatActivity
                 ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent, GravityFlags.Center)
         };
         _overlayTitle.SetTextColor(Android.Graphics.Color.White);
-        _overlayTitle.SetShadowLayer(8, 0, 0, Android.Graphics.Color.Black);
-        overlay.AddView(_overlayTitle);
+        _overlayTitle.LayoutParameters = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent) { Gravity = GravityFlags.CenterHorizontal };
+
+        _overlayInfo = new TextView(this)
+        {
+            TextSize = 17,
+            Gravity = GravityFlags.Center,
+            Visibility = ViewStates.Gone,
+            LayoutParameters = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent) { Gravity = GravityFlags.CenterHorizontal, TopMargin = Dp(10) }
+        };
+        _overlayInfo.SetMaxLines(8);
+        _overlayInfo.Ellipsize = Android.Text.TextUtils.TruncateAt.End;
+        _overlayInfo.SetMaxWidth(Dp(760));
+        _overlayInfo.SetTextColor(Android.Graphics.Color.Argb(235, 225, 230, 236));
+
+        // A dark rounded panel behind it: bare white text vanished over a bright picture.
+        var panel = new Android.Graphics.Drawables.GradientDrawable();
+        panel.SetColor(Android.Graphics.Color.Argb(220, 0, 0, 0));
+        panel.SetCornerRadius(Dp(14));
+        _overlayPanel = new LinearLayout(this)
+        {
+            Orientation = Orientation.Vertical,
+            Background = panel,
+            LayoutParameters = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent, GravityFlags.Center)
+        };
+        _overlayPanel.SetPadding(Dp(28), Dp(16), Dp(28), Dp(16));
+        _overlayPanel.LayoutChange += OnTitlePanelLayoutChange;
+        _drifting = false;
+        _overlayPanel.AddView(_overlayTitle);
+        _overlayPanel.AddView(_overlayInfo);
+        overlay.AddView(_overlayPanel);
 
         var bottom = new LinearLayout(this) { Orientation = Orientation.Vertical };
         bottom.SetPadding(Dp(24), Dp(8), Dp(24), Dp(24));
@@ -702,20 +868,469 @@ public class MainActivity : MauiAppCompatActivity
         bottom.AddView(_overlayProgress);
         bottom.AddView(_overlayTime);
         overlay.AddView(bottom);
+        _overlayBottom = bottom;
 
         _root.AddView(overlay);
         _nativeOverlay = overlay;
     }
 
+    /// <summary>Shows the bottom bar and hides it again after <see cref="BarHideMs"/>. A paused
+    /// recording keeps its position bar up until play. Live's bar (only ever "LIVE -m:ss", how far
+    /// behind live you are) hides even while paused: it shows on pause/play, a
+    /// rewind/FF and Menu, then gets out of the way.</summary>
+    private void ShowNativeBar()
+    {
+        if (_overlayBottom is not { } bar) return;
+        bar.Visibility = ViewStates.Visible;
+        var generation = ++_barGeneration;
+        _overlayHandler.PostDelayed(() =>
+        {
+            if (generation != _barGeneration || !_nativePlayerActive) return;
+            if (!_nativeLive && _player is { PlayWhenReady: false }) return; // paused recording: stays up until play
+            if (_overlayBottom is { } b) b.Visibility = ViewStates.Gone;
+        }, BarHideMs);
+    }
+
+    private int _infoGeneration;
+    private bool _infoOpen;
+
+    /// <summary>Menu's panel closes itself after this long if not closed with Menu.</summary>
+    private const int InfoTimeoutMs = 15000;
+
+    /// <summary>Menu while playing opens the info panel; Menu again closes it. Live refreshes
+    /// the title first, so the clock and the show's times are current.</summary>
+    private void ToggleNativeInfo()
+    {
+        if (_mosaicId is not null) ShowMosaicBanner();
+        else if (_infoOpen) HideNativeInfo();
+        else ShowNativeInfo();
+    }
+
+    private void ShowNativeInfo()
+    {
+        var generation = ++_infoGeneration;
+        SetNativeTitleVisible(true);
+        _infoOpen = true;
+        ShowNativeBar();
+        if (_nativeLive) _ = ShowLiveDetailsAsync(generation);
+        _overlayHandler.PostDelayed(() =>
+        {
+            if (generation == _infoGeneration && _infoOpen) HideNativeInfo();
+        }, InfoTimeoutMs);
+    }
+
+    private void HideNativeInfo()
+    {
+        ++_infoGeneration;
+        // Paused playback keeps its title up, as it always has; only the details go.
+        if (_player is { PlayWhenReady: false })
+        {
+            SetNativeTitleVisible(true);
+            return;
+        }
+        SetNativeTitleVisible(false);
+    }
+
+    /// <summary>The guide's description under the live title, when it has one.</summary>
+    private async Task ShowLiveDetailsAsync(int generation)
+    {
+        await UpdateLiveTitleAsync(_tuneGeneration);
+        if (generation != _infoGeneration || !_nativePlayerActive) return;
+        if (_shownAiring is not { } airing || _overlayInfo is not { } info) return;
+
+        var lines = new List<string>();
+        if (!string.IsNullOrWhiteSpace(airing.Description)) lines.Add(airing.Description.Trim());
+        if (airing is { IsMovie: true, Year: { } year }) lines.Add(year.ToString());
+        if (lines.Count == 0) return;
+
+        info.Text = string.Join("\n\n", lines);
+        if (_overlayPanel is { Visibility: ViewStates.Visible }) info.Visibility = ViewStates.Visible;
+    }
+
     private void SetNativeTitleVisible(bool visible)
     {
-        if (_overlayTitle is { } t) t.Visibility = visible ? ViewStates.Visible : ViewStates.Gone;
+        // Anything else touching the title (pause, channel banner, its timers) ends Menu's panel;
+        // ShowNativeInfo sets it open again after calling this.
+        _infoOpen = false;
+        if (_overlayPanel is { } t) t.Visibility = visible ? ViewStates.Visible : ViewStates.Gone;
+        // Pause and channel-change show the title alone; only Menu adds the details under it.
+        if (_overlayInfo is { } i) i.Visibility = ViewStates.Gone;
+        UpdateTitleDrift();
+    }
+
+    // While paused the title panel moves around the screen instead of sitting dead centre over
+    // the frozen frame, which also
+    // spares the panel from burn-in. It alternates between arcade styles every DriftSwitchMs, and each pause starts with the other style from the last one:
+    //  - Pong: drifts diagonally and bounces off the edges. Each leg is one straight
+    //    ViewPropertyAnimator run to the next edge, so nothing runs between bounces.
+    //  - Invaders: marches sideways in jerky steps, drops a row and turns round at each edge,
+    //    one step at a time, getting faster as it gets lower.
+    //    Back to the top once it reaches the bottom.
+    //  - Maze (Pac-Man-like): the screen fills with dots; the panel glides in straight runs,
+    //    heading for the most dots, out one side and back in the other through the "tunnel",
+    //    clearing them (a cleared board refills after a short beat).
+    // The three take turns: Pong, Invaders, Maze.
+    // Playing (channel banner, Menu while playing) stays centred.
+    private enum DriftStyle { Pong, Invaders, PacMan }
+    private bool _drifting;
+    private DriftStyle _driftStyle, _nextDriftStyle = DriftStyle.Pong;
+    private int _driftDirX = 1, _driftDirY = 1;
+    private long _driftStartedMs;
+    // Reused for every leg/step: a new Java peer each time would never be collected.
+    private Java.Lang.Runnable? _driftLegRunnable, _invaderStepRunnable, _driftSwitchRunnable, _pacLegRunnable, _mazeTickRunnable;
+    private int _pacDx = 1, _pacDy;
+    private Android.Views.Animations.LinearInterpolator? _driftInterpolator;
+    private const int DriftSpeedXDp = 45;    // Pong: dp per second, sideways
+    private const int DriftSpeedYDp = 30;    // Pong: dp per second, up/down
+    private const int DriftMarginDp = 24;    // keep this far off the screen edges
+    private const int DriftSwitchMs = 60000; // swap styles this often while paused
+    private const int InvaderStepDp = 18;    // Invaders: one sideways step
+    private const int InvaderDropDp = 36;    // Invaders: one row down at an edge
+    private const int InvaderSlowMs = 650;   // step interval at the top of the screen...
+    private const int InvaderFastMs = 220;   // ...and at the bottom
+    private const int PacCellDp = 48;        // Pac-Man: grid size; turns happen every 2-6 cells
+    private const int PacSpeedDp = 90;       // Pac-Man: dp per second
+    private const int MazeTickMs = 50;       // how often the dots under the panel get eaten
+    private const int MazeDotCellDp = 40;
+    private const int MazeRefillMs = 800;    // pause on a cleared board before it refills
+
+    private void UpdateTitleDrift()
+    {
+        var want = _nativePlayerActive
+                   && _player is { PlayWhenReady: false }
+                   && _overlayPanel is { Visibility: ViewStates.Visible };
+        if (want && !_drifting) StartTitleDrift();
+        else if (!want && _drifting) StopTitleDrift();
+    }
+
+    private static DriftStyle NextStyle(DriftStyle s) => s switch
+    {
+        DriftStyle.Pong => DriftStyle.Invaders,
+        DriftStyle.Invaders => DriftStyle.PacMan,
+        _ => DriftStyle.Pong,
+    };
+
+    private void StartTitleDrift()
+    {
+        if (_overlayPanel is not { } panel) return;
+        _drifting = true;
+        _driftLegRunnable ??= new Java.Lang.Runnable(DriftLeg);
+        _invaderStepRunnable ??= new Java.Lang.Runnable(InvaderStep);
+        _driftSwitchRunnable ??= new Java.Lang.Runnable(SwitchDriftStyle);
+        _pacLegRunnable ??= new Java.Lang.Runnable(PacLeg);
+        _mazeTickRunnable ??= new Java.Lang.Runnable(MazeTick);
+        _driftInterpolator ??= new Android.Views.Animations.LinearInterpolator();
+        _driftStyle = _nextDriftStyle;
+        _nextDriftStyle = NextStyle(_driftStyle);
+        _driftStartedMs = SystemClock.UptimeMillis();
+        BeginDriftStyle(panel);
+    }
+
+    private void BeginDriftStyle(AView panel)
+    {
+        _driftDirX = Random.Shared.Next(2) == 0 ? -1 : 1;
+        _driftDirY = Random.Shared.Next(2) == 0 ? -1 : 1;
+        switch (_driftStyle)
+        {
+            case DriftStyle.Pong: DriftLeg(); break;
+            case DriftStyle.Invaders: panel.PostDelayed(_invaderStepRunnable!, InvaderSlowMs); break;
+            default: BeginMaze(panel); break;
+        }
+        panel.PostDelayed(_driftSwitchRunnable!, DriftSwitchMs);
+    }
+
+    private void SwitchDriftStyle()
+    {
+        if (!_drifting || _overlayPanel is not { } panel) return;
+        CancelDriftMotion(panel);
+        _driftStyle = NextStyle(_driftStyle);
+        _nextDriftStyle = NextStyle(_driftStyle);
+        BeginDriftStyle(panel);
+    }
+
+    private void CancelDriftMotion(AView panel)
+    {
+        panel.Animate()!.Cancel();
+        if (_driftLegRunnable is { } leg) panel.RemoveCallbacks(leg);
+        if (_invaderStepRunnable is { } step) panel.RemoveCallbacks(step);
+        if (_driftSwitchRunnable is { } sw) panel.RemoveCallbacks(sw);
+        if (_pacLegRunnable is { } pl) panel.RemoveCallbacks(pl);
+        if (_mazeTickRunnable is { } mt) panel.RemoveCallbacks(mt);
+        EndMaze(panel);
+    }
+
+    private void StopTitleDrift()
+    {
+        // A blink of a "pause" (the player's own start-up, a quick pause/play) doesn't use up a
+        // style: the next real pause gets the one this would have shown.
+        if (_drifting && SystemClock.UptimeMillis() - _driftStartedMs < 1500) _nextDriftStyle = _driftStyle;
+        _drifting = false;
+        if (_overlayPanel is not { } panel) return;
+        CancelDriftMotion(panel);
+        panel.TranslationX = 0;
+        panel.TranslationY = 0;
+    }
+
+    /// <summary>Restart Pong's current leg when the panel changes size (live title refresh,
+    /// Menu's details), so a bigger panel never runs off the screen. Invaders re-measures on
+    /// every step anyway.</summary>
+    private void OnTitlePanelLayoutChange(object? sender, AView.LayoutChangeEventArgs e)
+    {
+        if (!_drifting || _driftStyle != DriftStyle.Pong || _overlayPanel is not { } panel) return;
+        if (e.Right - e.Left == e.OldRight - e.OldLeft && e.Bottom - e.Top == e.OldBottom - e.OldTop) return;
+        panel.Animate()!.Cancel();
+        panel.RemoveCallbacks(_driftLegRunnable!);
+        panel.Post(_driftLegRunnable!);
+    }
+
+    /// <summary>How far the panel may move from its centred layout position, each way.</summary>
+    private bool DriftBounds(AView panel, AView area, out float maxX, out float maxY)
+    {
+        maxX = maxY = 0;
+        if (panel.Width == 0 || area.Width == 0) return false;
+        float margin = Dp(DriftMarginDp);
+        maxX = Math.Max(0f, (area.Width - panel.Width) / 2f - margin);
+        maxY = Math.Max(0f, (area.Height - panel.Height) / 2f - margin);
+        return true;
+    }
+
+    private void DriftLeg()
+    {
+        if (!_drifting || _driftStyle != DriftStyle.Pong || _overlayPanel is not { } panel || _nativeOverlay is not { } area) return;
+        if (!DriftBounds(panel, area, out var maxX, out var maxY)) { panel.PostDelayed(_driftLegRunnable!, 100); return; }
+
+        // The panel is laid out centred; translation moves it from there.
+        var x = Math.Clamp(panel.TranslationX, -maxX, maxX);
+        var y = Math.Clamp(panel.TranslationY, -maxY, maxY);
+        // Bounce off whichever edge we're at.
+        if (x >= maxX - 0.5f) _driftDirX = -1; else if (x <= -maxX + 0.5f) _driftDirX = 1;
+        if (y >= maxY - 0.5f) _driftDirY = -1; else if (y <= -maxY + 0.5f) _driftDirY = 1;
+
+        float vx = maxX > 0 ? _driftDirX * Dp(DriftSpeedXDp) : 0;
+        float vy = maxY > 0 ? _driftDirY * Dp(DriftSpeedYDp) : 0;
+        if (vx == 0 && vy == 0) { panel.TranslationX = 0; panel.TranslationY = 0; return; } // no room
+        var tx = vx > 0 ? (maxX - x) / vx : vx < 0 ? (x + maxX) / -vx : float.MaxValue;
+        var ty = vy > 0 ? (maxY - y) / vy : vy < 0 ? (y + maxY) / -vy : float.MaxValue;
+        var t = Math.Max(0.05f, Math.Min(tx, ty)); // seconds to the next edge
+
+        panel.TranslationX = x;
+        panel.TranslationY = y;
+        panel.Animate()!
+            .TranslationX(Math.Clamp(x + vx * t, -maxX, maxX))!
+            .TranslationY(Math.Clamp(y + vy * t, -maxY, maxY))!
+            .SetDuration((long)(t * 1000))!
+            .SetInterpolator(_driftInterpolator)!
+            .WithEndAction(_driftLegRunnable)!
+            .Start();
+    }
+
+    private void PacLeg()
+    {
+        if (!_drifting || _driftStyle != DriftStyle.PacMan || _overlayPanel is not { } panel || _nativeOverlay is not { } area) return;
+        if (!DriftBounds(panel, area, out var maxX, out var maxY)) { panel.PostDelayed(_pacLegRunnable!, 100); return; }
+
+        var x = Math.Clamp(panel.TranslationX, -maxX, maxX);
+        var y = Math.Clamp(panel.TranslationY, -maxY, maxY);
+        float cell = Dp(PacCellDp);
+
+        // Through the tunnel: running off one side brings it back in on the other, same way.
+        var atSide = _pacDx != 0 && maxX > 0 && (_pacDx > 0 ? x >= maxX - 0.5f : x <= -maxX + 0.5f);
+        if (atSide) x = -x;
+        else
+        {
+            // Pick the next direction: never straight back, usually a turn, only where there's room.
+            var options = new List<(int dx, int dy)>();
+            foreach (var d in new[] { (1, 0), (-1, 0), (0, 1), (0, -1) })
+            {
+                if (d.Item1 == -_pacDx && d.Item2 == -_pacDy) continue;
+                if (d.Item2 != 0 && (maxY < cell || (d.Item2 > 0 ? y >= maxY - 0.5f : y <= -maxY + 0.5f))) continue;
+                options.Add(d);
+            }
+            if (options.Count == 0) options.Add((-_pacDx, -_pacDy));
+            // Usually head for the most uneaten dots; now and then wander.
+            var pick = options[Random.Shared.Next(options.Count)];
+            if (_mazeDots is { Remaining: > 0 } dots && Random.Shared.Next(4) != 0)
+            {
+                var best = -1;
+                foreach (var o in options)
+                {
+                    var tx2 = Math.Clamp(x + o.dx * cell * 4, -maxX, maxX);
+                    var ty2 = Math.Clamp(y + o.dy * cell * 4, -maxY, maxY);
+                    var l = (area.Width - panel.Width) / 2f;
+                    var t = (area.Height - panel.Height) / 2f;
+                    var n = dots.CountInside(l + Math.Min(x, tx2), t + Math.Min(y, ty2),
+                        l + Math.Max(x, tx2) + panel.Width, t + Math.Max(y, ty2) + panel.Height);
+                    if (n > best) { best = n; pick = o; }
+                }
+            }
+            (_pacDx, _pacDy) = pick;
+            if (_pacDx == 0 && _pacDy == 0) _pacDx = 1;
+        }
+
+        var dist = cell * Random.Shared.Next(2, 7);
+        var nx = Math.Clamp(x + _pacDx * dist, -maxX, maxX);
+        var ny = Math.Clamp(y + _pacDy * dist, -maxY, maxY);
+        var moved = Math.Abs(nx - x) + Math.Abs(ny - y);
+        panel.TranslationX = x;
+        panel.TranslationY = y;
+        if (moved < 1) { panel.PostDelayed(_pacLegRunnable!, 50); return; } // boxed in: pick again
+        panel.Animate()!
+            .TranslationX(nx)!
+            .TranslationY(ny)!
+            .SetDuration((long)(moved * 1000 / Dp(PacSpeedDp)))!
+            .SetInterpolator(_driftInterpolator)!
+            .WithEndAction(_pacLegRunnable)!
+            .Start();
+    }
+
+    private MazeDotsView? _mazeDots;
+    private long _refillDueMs = -1;
+
+    private void BeginMaze(AView panel)
+    {
+        if (_nativeOverlay is not { } area) return;
+        if (_mazeDots is null)
+        {
+            _mazeDots = new MazeDotsView(this);
+            area.AddView(_mazeDots, 0, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent));
+        }
+        _mazeDots.Visibility = ViewStates.Visible;
+        _mazeDots.Cols = 0; // laid out afresh on the first tick, at the overlay's real size
+        _refillDueMs = -1;
+        (_pacDx, _pacDy) = (_driftDirX, 0);
+        PacLeg();
+        panel.PostDelayed(_mazeTickRunnable!, MazeTickMs);
+    }
+
+    private void EndMaze(AView panel)
+    {
+        if (_mazeDots is { } d) d.Visibility = ViewStates.Gone;
+    }
+
+    private void MazeTick()
+    {
+        if (!_drifting || _driftStyle != DriftStyle.PacMan || _overlayPanel is not { } panel
+            || _nativeOverlay is not { } area || _mazeDots is not { } dots) return;
+        panel.PostDelayed(_mazeTickRunnable!, MazeTickMs);
+        var now = SystemClock.UptimeMillis();
+        if (area.Width == 0 || panel.Width == 0) return;
+        if (dots.Cols == 0)
+            dots.Reset(area.Width, area.Height, Dp(MazeDotCellDp), Dp(DriftMarginDp), Dp(4), Dp(10));
+
+        // The panel's box in overlay pixels (it is laid out centred; translation moves it).
+        var left = (area.Width - panel.Width) / 2f + panel.TranslationX;
+        var top = (area.Height - panel.Height) / 2f + panel.TranslationY;
+        dots.EatInside(left, top, left + panel.Width, top + panel.Height);
+        if (dots.Remaining == 0 && _refillDueMs < 0) _refillDueMs = now + MazeRefillMs;
+        if (_refillDueMs >= 0 && now >= _refillDueMs) { _refillDueMs = -1; dots.Refill(); }
+    }
+
+    /// <summary>The Maze style's dots, drawn in one view (hundreds of child views would be far
+    /// too heavy for the Stick). Corner dots are big.</summary>
+    private sealed class MazeDotsView : AView
+    {
+        private readonly Android.Graphics.Paint _paint = new(Android.Graphics.PaintFlags.AntiAlias)
+        { Color = Android.Graphics.Color.Argb(235, 255, 220, 180) };
+        private bool[] _eaten = Array.Empty<bool>();
+        private float _ox, _oy, _cell = 1, _r, _bigR;
+        public int Cols, Rows, Remaining;
+
+        public MazeDotsView(Android.Content.Context context) : base(context) { }
+        public MazeDotsView(IntPtr handle, JniHandleOwnership transfer) : base(handle, transfer) { }
+
+        public void Reset(int width, int height, float cell, float margin, float r, float bigR)
+        {
+            (_cell, _r, _bigR) = (cell, r, bigR);
+            Cols = Math.Max(1, (int)((width - 2 * margin) / cell) + 1);
+            Rows = Math.Max(1, (int)((height - 2 * margin) / cell) + 1);
+            _ox = (width - (Cols - 1) * cell) / 2f;
+            _oy = (height - (Rows - 1) * cell) / 2f;
+            _eaten = new bool[Cols * Rows];
+            Remaining = _eaten.Length;
+            Invalidate();
+        }
+
+        public void Refill()
+        {
+            Array.Clear(_eaten);
+            Remaining = _eaten.Length;
+            Invalidate();
+        }
+
+        private bool IsBig(int c, int r) => (c == 0 || c == Cols - 1) && (r == 0 || r == Rows - 1);
+
+        private (int c0, int c1, int r0, int r1) Span(float l, float t, float rt, float b) => (
+            Math.Max(0, (int)Math.Ceiling((l - _ox) / _cell)), Math.Min(Cols - 1, (int)Math.Floor((rt - _ox) / _cell)),
+            Math.Max(0, (int)Math.Ceiling((t - _oy) / _cell)), Math.Min(Rows - 1, (int)Math.Floor((b - _oy) / _cell)));
+
+        public (int ate, bool big) EatInside(float l, float t, float rt, float b)
+        {
+            if (Cols == 0) return (0, false);
+            var (c0, c1, r0, r1) = Span(l, t, rt, b);
+            int ate = 0; var big = false;
+            for (var r = r0; r <= r1; r++)
+                for (var c = c0; c <= c1; c++)
+                {
+                    var i = r * Cols + c;
+                    if (_eaten[i]) continue;
+                    _eaten[i] = true;
+                    ate++;
+                    big |= IsBig(c, r);
+                }
+            if (ate > 0) { Remaining -= ate; Invalidate(); }
+            return (ate, big);
+        }
+
+        public int CountInside(float l, float t, float rt, float b)
+        {
+            if (Cols == 0) return 0;
+            var (c0, c1, r0, r1) = Span(l, t, rt, b);
+            var n = 0;
+            for (var r = r0; r <= r1; r++)
+                for (var c = c0; c <= c1; c++)
+                    if (!_eaten[r * Cols + c]) n++;
+            return n;
+        }
+
+        protected override void OnDraw(Android.Graphics.Canvas canvas)
+        {
+            for (var r = 0; r < Rows; r++)
+                for (var c = 0; c < Cols; c++)
+                    if (!_eaten[r * Cols + c])
+                        canvas.DrawCircle(_ox + c * _cell, _oy + r * _cell, IsBig(c, r) ? _bigR : _r, _paint);
+        }
+    }
+
+    private void InvaderStep()
+    {
+        if (!_drifting || _driftStyle != DriftStyle.Invaders || _overlayPanel is not { } panel || _nativeOverlay is not { } area) return;
+        if (!DriftBounds(panel, area, out var maxX, out var maxY)) { panel.PostDelayed(_invaderStepRunnable!, 100); return; }
+
+        var x = Math.Clamp(panel.TranslationX, -maxX, maxX);
+        var y = Math.Clamp(panel.TranslationY, -maxY, maxY);
+        var nx = x + _driftDirX * Dp(InvaderStepDp);
+        if (nx > maxX || nx < -maxX)
+        {
+            // At the edge: down a row and turn round. Past the bottom, start again at the top.
+            _driftDirX = -_driftDirX;
+            nx = x;
+            y += Dp(InvaderDropDp);
+            if (y > maxY) y = -maxY;
+        }
+        panel.TranslationX = nx;
+        panel.TranslationY = y;
+
+        // Faster the lower it gets, like the real march.
+        var depth = maxY > 0 ? (y + maxY) / (2 * maxY) : 0f;
+        panel.PostDelayed(_invaderStepRunnable!, (long)(InvaderSlowMs - (InvaderSlowMs - InvaderFastMs) * depth));
     }
 
     private void NativeOverlayTick()
     {
         if (!_nativePlayerActive || _player is not { } p) return;
         var duration = p.Duration;
+        if (_nativeLive && StallWatchdog(p)) { _overlayHandler.PostDelayed(NativeOverlayTick, 500); return; }
         if (_mosaicId is not null)
         {
             _overlayTime!.Text = "";
@@ -731,6 +1346,104 @@ public class MainActivity : MauiAppCompatActivity
             _overlayTime!.Text = $"{FormatTime(p.CurrentPosition)} / {FormatTime(duration)}";
         }
         _overlayHandler.PostDelayed(NativeOverlayTick, 500);
+    }
+
+    // Stall watchdog. On a channel with damaged reception ExoPlayer can stop loading, or the decoder
+    // can wedge, without reporting an error, and the picture stays frozen until the channel is tuned
+    // again by hand. This does that: no progress for StallRecoverMs while we want to be playing ->
+    // jump to the live edge (which also throws the stuck buffer away); stuck again within a
+    // minute -> tune the channel afresh. Never while paused, and never mid-tune.
+    private const long StallRecoverMs = 8000;
+    private long _wdLastPosition = -1;
+    private long _wdProgressAtMs;
+    private long _wdLastRecoveryMs;
+    private int _wdRecoveries;
+    private long _wdLastLogMs;
+    // When the buffer was first seen claiming to reach impossibly far past the live edge.
+    private long _wdBogusSinceMs;
+
+    /// <summary>Throw the whole buffer away and start again at the live edge. A plain
+    /// SeekToDefaultPosition is not enough: when the buffer claims to reach past the target (which a
+    /// corrupt timestamp makes it do), ExoPlayer seeks INSIDE that buffer and keeps the bad data.
+    /// Stop() releases the media period, so the Prepare() after it reloads from scratch.</summary>
+    private static void ReloadAtLiveEdge(IExoPlayer p)
+    {
+        p.Stop();
+        p.SeekToDefaultPosition();
+        p.Prepare();
+        p.Play();
+    }
+
+    private void ResetStallWatchdog()
+    {
+        _wdLastPosition = -1;
+        _wdProgressAtMs = SystemClock.ElapsedRealtime();
+        _wdRecoveries = 0;
+        _wdBogusSinceMs = 0;
+    }
+
+    /// <summary>True when it just kicked off a recovery (the caller skips the rest of the tick).</summary>
+    private bool StallWatchdog(IExoPlayer p)
+    {
+        var now = SystemClock.ElapsedRealtime();
+        var position = p.CurrentPosition;
+        var state = p.PlaybackState;
+        if (now - _wdLastLogMs >= 10000)
+        {
+            _wdLastLogMs = now;
+            Log.Info(Tag, $"player state={state} playWhenReady={p.PlayWhenReady} pos={position} " +
+                          $"dur={p.Duration} bufPos={p.BufferedPosition} ahead={p.TotalBufferedDuration}");
+        }
+
+        // A corrupt timestamp in the broadcast (seen: one video packet stamped
+        // 8569.5 s between 2976.9 s and 2977.4 s) makes ExoPlayer believe it has an hour and a half
+        // buffered. It stops loading, plays out the few real seconds it holds, then freezes - and
+        // re-preparing in place reloads the same packet. Rejoining the live edge once it has moved
+        // past the bad packet (LiveOffsetMs plus a margin) skips it.
+        var duration = p.Duration;
+        if (duration > 0 && p.BufferedPosition - duration > 30000)
+        {
+            if (_wdBogusSinceMs == 0)
+            {
+                _wdBogusSinceMs = now;
+                Log.Warn(Tag, $"Buffered position {p.BufferedPosition} ms is {(p.BufferedPosition - duration) / 1000} s " +
+                              $"past the live edge ({duration}): corrupt timestamp in the stream; rejoining live shortly");
+            }
+            else if (now - _wdBogusSinceMs >= LiveOffsetMs + 2000)
+            {
+                _wdBogusSinceMs = 0;
+                _wdProgressAtMs = now;
+                Log.Warn(Tag, "Rejoining live past the corrupt timestamp");
+                ReloadAtLiveEdge(p);
+                return true;
+            }
+        }
+        else _wdBogusSinceMs = 0;
+
+        var wantsToPlay = p.PlayWhenReady && _tuningPath is null &&
+            (state == BasePlayer.InterfaceConsts.StateBuffering || state == BasePlayer.InterfaceConsts.StateReady);
+        if (!wantsToPlay || position != _wdLastPosition)
+        {
+            _wdLastPosition = position;
+            _wdProgressAtMs = now;
+            if (_wdRecoveries > 0 && now - _wdLastRecoveryMs > 60000) _wdRecoveries = 0;
+            return false;
+        }
+        if (now - _wdProgressAtMs < StallRecoverMs) return false;
+
+        _wdProgressAtMs = now;
+        _wdLastRecoveryMs = now;
+        _wdRecoveries++;
+        Log.Warn(Tag, $"Stall watchdog: no progress for {StallRecoverMs} ms (state={state}, " +
+                      $"ahead={p.TotalBufferedDuration} ms, bufPos={p.BufferedPosition}, pos={position}); " +
+                      $"recovery #{_wdRecoveries}");
+        if (_wdRecoveries >= 2 && _nativePath.Length > 0)
+        {
+            _ = TuneAsync(_nativePath, ++_tuneGeneration, 0);
+            return true;
+        }
+        ReloadAtLiveEdge(p);
+        return true;
     }
 
     /// <summary>How far behind live playback is, beyond the normal live offset; 0 at live.</summary>
@@ -766,14 +1479,21 @@ public class MainActivity : MauiAppCompatActivity
     private void CloseNativePlayer()
     {
         _overlayHandler.RemoveCallbacksAndMessages(null);
+        StopTitleDrift();
         if (_nativeOverlay is { } ov)
         {
             _root.RemoveView(ov);
             _nativeOverlay = null;
+            _mazeDots = null;
             _overlayTitle = null;
+            _overlayInfo = null;
+            _overlayPanel = null;
+            _shownAiring = null;
             _overlayTime = null;
             _overlayProgress = null;
+            _overlayBottom = null;
         }
+        _barGeneration++;
         if (_playerView is { } pv) { _root.RemoveView(pv); _playerView = null; }
         if (_player is { } p) { p.Release(); _player = null; }
         if (_webView.Visibility != ViewStates.Visible)
@@ -786,6 +1506,7 @@ public class MainActivity : MauiAppCompatActivity
         if (_mosaicId is { } mosaic)
             _ = Task.Run(() => Server.MultiView.ForwardAsync("POST", $"/api/mosaic/{mosaic}/stop", null));
         _mosaicId = null;
+        _mosaicSpotlight = _mosaicFocus = false;
         _mosaicLabels = [];
         _nativePlayerActive = false;
         _nativeLive = false;
@@ -807,13 +1528,18 @@ public class MainActivity : MauiAppCompatActivity
     /// live stream is playing again.</summary>
     private sealed class PlayerListener(MainActivity activity) : DisposingPlayerListener
     {
-        public void OnPlaybackStateChanged(int playbackState)
+        public override void OnPlaybackStateChanged(int playbackState)
         {
             if (playbackState == BasePlayer.InterfaceConsts.StateEnded) activity.CloseNativePlayer();
             else if (playbackState == BasePlayer.InterfaceConsts.StateReady) activity._nativeErrorRetries = 0;
         }
 
-        public void OnPlayerError(PlaybackException? error) => activity.OnNativePlayerError();
+        public override void OnPlayerError(PlaybackException? error)
+        {
+            Log.Warn(Tag, $"Player error {error?.ErrorCodeName}: {error?.Message}");
+            error?.Dispose();
+            activity.OnNativePlayerError();
+        }
 
         // Multi-view: the audio tracks appear only once the stream has loaded.
         public override void OnTracksChanged(Tracks? tracks)
@@ -848,6 +1574,13 @@ public class MainActivity : MauiAppCompatActivity
                     _repeatHandler.RemoveCallbacksAndMessages(null);
                     RepeatTick();
                 }
+                return true;
+            }
+            // While something plays, Menu (the three lines) is "what am I watching": the time, the
+            // title, when the show runs and its description. Menu again closes it.
+            if (e.KeyCode == Keycode.Menu && _nativePlayerActive)
+            {
+                if (e.RepeatCount == 0) ToggleNativeInfo();
                 return true;
             }
             if (e.RepeatCount == 0 && HandleOneShot(e.KeyCode)) return true;
@@ -899,6 +1632,7 @@ public class MainActivity : MauiAppCompatActivity
         {
             if (holdTicks == 0 && key == Keycode.DpadLeft) StepMosaicPane(-1);
             else if (holdTicks == 0 && key == Keycode.DpadRight) StepMosaicPane(+1);
+            else if (holdTicks == 0) StepMosaicPane(0);
             return;
         }
 
@@ -909,13 +1643,17 @@ public class MainActivity : MauiAppCompatActivity
             if (key == Keycode.DpadUp) StepChannel(+1);
             else if (key == Keycode.DpadDown) StepChannel(-1);
             else if (_targetPath is null && _player is { } lp)
+            {
                 SeekLive(lp, (key == Keycode.DpadLeft ? -1 : 1) * SeekSeconds(holdTicks) * 1000L);
+                ShowNativeBar();
+            }
             return;
         }
 
         if (_player is not { } p) return;
         if (key == Keycode.DpadLeft) p.SeekTo(Math.Max(0, p.CurrentPosition - SeekSeconds(holdTicks) * 1000L));
         else if (key == Keycode.DpadRight) p.SeekTo(p.CurrentPosition + SeekSeconds(holdTicks) * 1000L);
+        ShowNativeBar();
     }
 
     // 10s on the first press, 5s more per repeat while held, capped at a minute.
@@ -947,6 +1685,7 @@ public class MainActivity : MauiAppCompatActivity
                         if (_nativeLive) _ = UpdateLiveTitleAsync(_tuneGeneration);
                     }
                     else { p.Play(); SetNativeTitleVisible(false); }
+                    ShowNativeBar();
                 }
                 return true;
             }
@@ -1007,10 +1746,10 @@ public class MainActivity : MauiAppCompatActivity
 
         [JavascriptInterface]
         [Export("playMosaic")]
-        public void PlayMosaic(string url, string id, string channelsJson) =>
+        public void PlayMosaic(string url, string id, string channelsJson, string layout) =>
             activity.RunOnUiThread(() =>
             {
-                try { activity.ShowMosaicPlayer(url, id, channelsJson); }
+                try { activity.ShowMosaicPlayer(url, id, channelsJson, layout); }
                 catch (Exception ex)
                 {
                     Toast.MakeText(activity, $"Multi-view error: {ex.Message}", ToastLength.Long)!.Show();

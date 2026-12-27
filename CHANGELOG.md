@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.0 — 2026-12-27
+
+- **A live channel that hits an error recovers again.** Since 1.1.2 the app never heard about player
+  errors, so it did not retry: the picture froze until you backed out and tuned again. It also
+  watches for a picture that stops without an error, which damaged reception can cause, and
+  rejoins live by itself.
+- **A recording that ends closes the player again**, the same fault.
+- **Multi-view: the channel you pick gets bigger** (75% of the width) with two or three channels, with
+  show titles, and captions under the small picture when there are two. ↑ / ↓ go back to equal sizes.
+- **Multi-view leaves commercials by itself** and comes back when your channel does. Both need
+  tablo-web 1.3.0 or later.
+- **Menu shows what you are watching**: the time, the title, when it ends and the description.
+- **The bar at the bottom hides itself** after four seconds.
+- **While paused, the title moves around the screen** instead of sitting still over the picture.
+- Live channels are named by network where that is clearer ("4.2 Fox" rather than a call sign).
+- The guide no longer comes up empty when the app has been open for days.
+- Free channels that publish an id instead of a film's name now show the name.
+
 ## 1.1.3 — 2026-10-26
 
 - **Pausing live TV names the episode on screen.** The title was fixed when the channel was
