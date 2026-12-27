@@ -83,8 +83,8 @@ Tablo account it already has. With no server, the tab stays hidden.
   bigger**: 75% of the width, with the others at 25%. **↑ / ↓** go back to equal sizes. Show titles are
   on the picture, and with two channels the small one has its captions underneath.
 - **It leaves commercials by itself.** While a channel is enlarged and goes to a commercial, the
-  picture and sound move to one that is not in a break, and come back afterwards. It works for live
-  programmes on antenna channels, and it can misjudge a long silence for a few seconds.
+  picture and sound move to one that is not in a break, and stay there until that one breaks too. It works for live
+  programmes on antenna channels, and it can misjudge a long silence.
   **← / →** also stop the automatic moves for a minute, each press starting the minute over. To turn them off, see [tablo-web's settings](https://github.com/ksaye/tablo-web/blob/main/docs/configuration.md#multi-view).
 - With four channels, or an older tablo-web, a yellow border marks the one you hear.
 - Every antenna channel uses a tuner while multi-view runs.

@@ -9,7 +9,7 @@
 - **A recording that ends closes the player again**, the same fault.
 - **Multi-view: the channel you pick gets bigger** (75% of the width) with two or three channels, with
   show titles, and captions under the small picture when there are two. ↑ / ↓ go back to equal sizes.
-- **Multi-view leaves commercials by itself** and comes back when your channel does. ← / → also hold it
+- **Multi-view leaves commercials by itself**, for a channel that is not in one. ← / → also hold it
   off for a minute. These need tablo-web 1.3.0 or later.
 - **Menu shows what you are watching**: the time, the title, when it ends and the description.
 - **The bar at the bottom hides itself** after four seconds.
