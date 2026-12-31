@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Free streaming channels can be paused for more than a minute.** They do not come from the Tablo, and
+  their providers keep only the last 36-60 seconds, so a longer pause lost its place. The app now
+  keeps the video itself while you watch, on the Fire TV: up to 30 minutes, 600 MB or a third of the free
+  space, whichever is least (around 10 minutes on a Stick with 1.2 GB free). It is deleted when you stop
+  watching or change channel. With too little space, the channel plays as before. Antenna channels are unchanged.
+
 ## 1.2.0 — 2026-12-27
 
 - **A live channel that hits an error recovers again.** Since 1.1.2 the app never heard about player

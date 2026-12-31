@@ -19,6 +19,7 @@ driven entirely by the remote. It talks to the DVR directly — **no server, no 
     or straight away if you press **Center**.
   - **Pause, rewind and fast-forward live TV.** Everything since you tuned the channel stays
     seekable, and the screen shows how far behind live you are.
+    Free streaming channels keep less: about 10 minutes on a Stick with 1.2 GB free, up to 30 with more.
 - **Multi-view, when there is a tablo-web server on your network** — 2–4 live channels at once.
   See [Multi-view](#multi-view).
 - **Recordings** — artwork, search and sort, and seeking.

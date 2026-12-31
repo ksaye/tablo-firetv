@@ -38,6 +38,10 @@ public sealed class LocalServer
     };
     private readonly ConcurrentDictionary<string, (string Url, DateTime Created)> _recordingPlaylists = new();
 
+    private static string FastBufferRoot => Path.Combine(FileSystem.CacheDirectory, "fast");
+    private readonly SemaphoreSlim _fastStarting = new(1, 1);
+    private FastBuffer? _fast;
+
     public TabloSession Tablo { get; }
     /// <summary>Multi-view through a tablo-web server on the network, when there is one.</summary>
     public MultiViewLink MultiView { get; }
@@ -58,6 +62,7 @@ public sealed class LocalServer
     public void Start()
     {
         Tablo.Restore();
+        FastBuffer.Clear(FastBufferRoot);
         _listener.Start();
         _ = Task.Run(AcceptLoopAsync);
         _ = Task.Run(() => Tablo.WarmAsync(CancellationToken.None));
@@ -134,6 +139,12 @@ public sealed class LocalServer
         var response = context.Response;
         var query = request.QueryString;
         var refresh = query["refresh"] == "true";
+
+        if (method == "GET" && path.StartsWith("/api/fast/"))
+        {
+            await FastAsync(response, path);
+            return;
+        }
 
         switch (method, path)
         {
@@ -410,7 +421,8 @@ public sealed class LocalServer
     /// <summary>
     /// Start playing something and say where the native player should fetch it from. Nothing is
     /// transcoded: a live channel is the Tablo's own playlist, a recording a rewritten copy of it
-    /// (see <see cref="RecordingPlaylistAsync"/>), and a free streaming channel its CDN playlist.
+    /// (see <see cref="RecordingPlaylistAsync"/>), and a free streaming channel a local copy of its
+    /// last minutes (see <see cref="FastBuffer"/>), or its CDN playlist when that is not possible.
     /// </summary>
     public async Task<PlayDto> PlayAsync(string path, bool live, double position, int duration)
     {
@@ -419,7 +431,7 @@ public sealed class LocalServer
             var fast = await Tablo.WithRetryAsync(c => c.WatchAsync(path));
             if (string.IsNullOrWhiteSpace(fast?.PlaylistUrl))
                 throw new InvalidOperationException("That channel has no stream.");
-            return new PlayDto("", fast!.PlaylistUrl!, true, 0, 0);
+            return new PlayDto("", await BufferedAsync(path) ?? fast!.PlaylistUrl!, true, 0, 0);
         }
 
         var watch = await TuneAsync(path);
@@ -431,6 +443,54 @@ public sealed class LocalServer
         var id = Guid.NewGuid().ToString("n")[..12];
         _recordingPlaylists[id] = (watch.PlaylistUrl!, now);
         return new PlayDto("", $"/api/direct/{id}.m3u8", false, position, duration);
+    }
+
+    /// <summary>Where to play a free channel from so that it can be paused; null to use its CDN.</summary>
+    private async Task<string?> BufferedAsync(string path)
+    {
+        await _fastStarting.WaitAsync();
+        try
+        {
+            if (_fast is not { Running: true } || _fast.ChannelPath != path)
+            {
+                _fast?.Dispose();
+                _fast = null;
+                var free = new Android.OS.StatFs(FileSystem.CacheDirectory).AvailableBytes;
+                _fast = await FastBuffer.StartAsync(path, FastBufferRoot, free, _device,
+                    async () => (await Tablo.WithRetryAsync(c => c.WatchAsync(path)))?.PlaylistUrl
+                                ?? throw new InvalidOperationException("that channel has no stream"), _log);
+            }
+            return $"/api/fast/{_fast.Id}/index.m3u8";
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning("{Path} plays without a pause buffer: {Message}", path, ex.Message);
+            return null;
+        }
+        finally { _fastStarting.Release(); }
+    }
+
+    private async Task FastAsync(HttpListenerResponse response, string path)
+    {
+        var parts = path.Split('/');    // "", "api", "fast", id, name
+        if (_fast is { Running: true } fast && parts.Length == 5 && parts[3] == fast.Id)
+        {
+            if (parts[4] == "index.m3u8")
+            {
+                await WriteTextAsync(response, 200, "application/vnd.apple.mpegurl", fast.Playlist());
+                return;
+            }
+            if (fast.FileNamed(parts[4]) is { } name)
+            {
+                await using var file = File.OpenRead(name);
+                response.ContentType = "video/mp2t";
+                response.ContentLength64 = file.Length;
+                await file.CopyToAsync(response.OutputStream);
+                response.Close();
+                return;
+            }
+        }
+        await WriteAsync(response, 404, "text/plain", "Not found"u8.ToArray());
     }
 
     /// <summary>
