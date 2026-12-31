@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.1 — 2026-12-30
 
 - **Free streaming channels can be paused for more than a minute.** They do not come from the Tablo, and
   their providers keep only the last 36-60 seconds, so a longer pause lost its place. The app now

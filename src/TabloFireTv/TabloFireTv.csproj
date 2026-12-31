@@ -12,8 +12,8 @@
 
     <ApplicationTitle>Tablo for Fire TV</ApplicationTitle>
     <ApplicationId>io.github.ksaye.tablofiretv</ApplicationId>
-    <ApplicationDisplayVersion>1.2.0</ApplicationDisplayVersion>
-    <ApplicationVersion>6</ApplicationVersion>
+    <ApplicationDisplayVersion>1.2.1</ApplicationDisplayVersion>
+    <ApplicationVersion>8</ApplicationVersion>
 
     <SupportedOSPlatformVersion>24.0</SupportedOSPlatformVersion>
 
